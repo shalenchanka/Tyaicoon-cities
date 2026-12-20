@@ -1,0 +1,56 @@
+name: Recheck cities and publish
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '23 3,15 * * *'
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: publish-registry
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s tests
+      - run: python3 -I scripts/registry.py publish
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: checked-index
+          path: index.json
+          retention-days: 1
+          if-no-files-found: error
+  publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
+        with:
+          name: checked-index
+          path: checked
+      - name: Publish only the verified data
+        run: |
+          set -euo pipefail
+          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
+          blob=$(git hash-object -w -- checked/index.json)
+          tree=$(printf '100644 blob %s\tindex.json\n' "$blob" | git mktree)
+          parent=()
+          if git ls-remote --exit-code origin refs/heads/published >/dev/null; then
+            git fetch --depth=1 origin refs/heads/published
+            parent=(-p "$(git rev-parse FETCH_HEAD)")
+          fi
+          commit=$(git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit-tree "$tree" "${parent[@]}" -m "Recheck playable cities at $GITHUB_SHA")
+          git push origin "$commit:refs/heads/published"

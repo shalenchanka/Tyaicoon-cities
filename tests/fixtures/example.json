@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "id": "sample-city",
+  "name": "Sample City",
+  "play": "https://games.example.com/sample-city/",
+  "engine": "0123abc",
+  "airports": [
+    {"icao": "ZZAA", "iata": "ZAA", "name": "Sample Airport", "lon": -30.5, "lat": 43.25}
+  ],
+  "credits": "Fictional example"
+}
