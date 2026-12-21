@@ -4,6 +4,7 @@ import io
 import http.client
 import json
 import socket
+import sys
 import tempfile
 import unittest
 from email.message import Message
@@ -14,11 +15,16 @@ from scripts import registry
 
 
 FIXTURE = Path(__file__).parent / "fixtures" / "example.json"
+V2_FIXTURE = FIXTURE.with_name("example-v2.json")
 PUBLIC = (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("93.184.215.14", 443))
 
 
 def example():
     return json.loads(FIXTURE.read_bytes())
+
+
+def multimodal_example():
+    return json.loads(V2_FIXTURE.read_bytes())
 
 
 class CardTests(unittest.TestCase):
@@ -66,6 +72,60 @@ class CardTests(unittest.TestCase):
         with self.assertRaises(registry.Invalid):
             registry.validate_card(card)
 
+    def test_v2_accepts_each_transport_mode_and_optional_empty_arrays(self):
+        card = multimodal_example()
+        registry.validate_card(card, "sample-harbor")
+        registry.validate_card(dict(card, airports=[]))
+        registry.validate_card(dict(example(), version=2, gateways=[]))
+
+    def test_all_fifteen_nonempty_mode_combinations_publish_independently(self):
+        for mask in range(1, 16):
+            card = multimodal_example()
+            card["gateways"] = [g for i, g in enumerate(card["gateways"]) if mask & (2 << i)]
+            if mask & 1:
+                card["airports"] = example()["airports"]
+            if not card["gateways"]:
+                del card["gateways"]
+            with self.subTest(mask=mask):
+                registry.validate_card(card)
+                indexes = registry.build_indexes({card["id"]: card})
+                self.assertEqual(json.loads(indexes["index-v2.json"])["cities"], [card])
+                self.assertEqual(len(json.loads(indexes["index.json"])["cities"]), int(bool(mask & 1)))
+
+    def test_rejects_v1_gateways_and_v2_without_any_transport(self):
+        for card in (
+            dict(example(), gateways=multimodal_example()["gateways"]),
+            dict(example(), version=2, airports=[]),
+            dict(multimodal_example(), gateways=[]),
+            dict(multimodal_example(), gateways=[], airports=[]),
+        ):
+            with self.subTest(card=card), self.assertRaises(registry.Invalid):
+                registry.validate_card(card)
+
+    def test_v2_rejects_invalid_gateway_fields(self):
+        for key, value in [
+            ("mode", "air"), ("mode", []), ("mode", "ferry"), ("code", "../X"),
+            ("code", "CENTER\n"), ("code", "a-01"), ("code", "A--01"),
+            ("code", "X" * 25), ("name", "look\u202ealike"), ("name", "   "),
+            ("lon", float("nan")), ("lat", True), ("lat", 91), ("play", "https://example.org/"),
+        ]:
+            with self.subTest(key=key, value=value), self.assertRaises(registry.Invalid):
+                card = multimodal_example()
+                card["gateways"][0][key] = value
+                registry.validate_card(card)
+
+    def test_v2_limits_gateways_and_scopes_codes_to_the_city_and_mode(self):
+        card = multimodal_example()
+        template = card["gateways"][0]
+        card["gateways"] = [dict(template, code=f"STOP-{number}") for number in range(128)]
+        registry.validate_card(card)
+        card["gateways"].append(dict(template, code="STOP-OVERFLOW"))
+        with self.assertRaisesRegex(registry.Invalid, "up to 128"):
+            registry.validate_card(card)
+        card["gateways"] = [template, dict(template, name="Another Place")]
+        with self.assertRaisesRegex(registry.Invalid, "duplicate gateway"):
+            registry.validate_card(card)
+
     def test_rejects_duplicate_json_keys(self):
         with self.assertRaises(registry.Invalid):
             registry.parse_card(b'{"airports":[{"icao":"ZZAA","icao":"ZZAB"}]}')
@@ -90,6 +150,35 @@ class IndexTests(unittest.TestCase):
         data = registry.index({"bbb": second, "aaa": first})
         self.assertEqual(json.loads(data)["cities"], [first, second])
         self.assertTrue(data.endswith(b"\n"))
+
+    def test_builds_compatible_and_multimodal_indexes_from_mixed_cards(self):
+        legacy = example()
+        multimodal = dict(multimodal_example(), airports=legacy["airports"])
+        surface_only = dict(multimodal_example(), id="surface-only", airports=[],
+                            play="https://games.example.com/surface-only/")
+        cards = {card["id"]: card for card in (surface_only, legacy, multimodal)}
+        built = registry.build_indexes(cards, checked_at="timestamp")
+        old_index = json.loads(built["index.json"])
+        new_index = json.loads(built["index-v2.json"])
+        self.assertEqual(old_index["version"], 1)
+        compatible = dict(multimodal, version=1)
+        compatible.pop("gateways")
+        self.assertEqual(old_index["cities"], [legacy, compatible])
+        for card in old_index["cities"]:
+            registry.validate_card(card)
+        self.assertEqual(new_index, {
+            "version": 2, "checkedAt": "timestamp",
+            "cities": [legacy, multimodal, surface_only],
+        })
+        self.assertEqual(old_index["checkedAt"], new_index["checkedAt"])
+
+    def test_validates_v2_index_budget_before_writing_either_file(self):
+        card = multimodal_example()
+        cards = {card["id"]: card}
+        with patch.object(registry, "MAX_INDEX", 50):
+            registry.index(cards)
+            with self.assertRaisesRegex(registry.Invalid, "index-v2.json exceeds"):
+                registry.build_indexes(cards)
 
     def test_rejects_duplicate_play_and_oversize_index(self):
         card = example()
@@ -119,6 +208,20 @@ class IndexTests(unittest.TestCase):
             with self.subTest(record=record), patch.object(registry, "git", return_value=record):
                 with self.assertRaises(registry.Invalid):
                     registry.committed_cards("a" * 40)
+
+    def test_pr_rejects_both_generated_indexes_before_reading_cards(self):
+        base, head, merge = ("a" * 40, "b" * 40, "c" * 40)
+        argv = ["registry.py", "pr", base, head, merge]
+        for name in ("index.json", "index-v2.json"):
+            git_results = [f"{base} {head}\n".encode(), f"{name}\0".encode()]
+            with self.subTest(name=name), patch.object(sys, "argv", argv), patch.object(
+                registry, "git", side_effect=git_results
+            ) as git, patch.object(registry, "committed_cards") as read_cards:
+                with self.assertRaisesRegex(registry.Invalid, "generated by the publication workflow"):
+                    registry.main()
+                git.assert_called_with("diff", "--name-only", "-z", base, merge,
+                                       "--", "index.json", "index-v2.json")
+                read_cards.assert_not_called()
 
     def test_checks_only_added_and_changed_cards(self):
         card = example()
@@ -191,6 +294,25 @@ class FetchTests(unittest.TestCase):
             paths = [call.args[1] for call in fetch.call_args_list]
             self.assertEqual(paths, ["/sample-city/", "/sample-city/city.json"])
 
+    def test_hosted_v2_gateway_metadata_must_match(self):
+        card = multimodal_example()
+        hosted = copy.deepcopy(card)
+        hosted["gateways"][1]["code"] = "DOWNTOWN"
+        for candidate in (card, hosted):
+            html = b'<meta name="tyaicoon-city" content="1">'
+            with self.subTest(candidate=candidate), patch.object(
+                registry, "public_addresses", return_value=[PUBLIC]
+            ), patch.object(
+                registry, "fetch", side_effect=[html, json.dumps(candidate).encode()]
+            ) as fetch:
+                if candidate == card:
+                    registry.verify_card(card)
+                else:
+                    with self.assertRaisesRegex(registry.Invalid, "deployed city.json differs"):
+                        registry.verify_card(card)
+                self.assertEqual([call.args[1] for call in fetch.call_args_list],
+                                 ["/sample-harbor/", "/sample-harbor/city.json"])
+
     def test_requires_an_html_opt_in_marker(self):
         for html in [b"<html>", b'<!-- <meta name="tyaicoon-city" content="1"> -->']:
             with patch.object(registry, "public_addresses", return_value=[PUBLIC]):
@@ -253,15 +375,20 @@ class ReputationTests(unittest.TestCase):
 
     def test_publish_suspends_failed_candidates_and_reports_freshness(self):
         card = example()
-        blocked = dict(card, id="blocked-city", play="https://bad.example/")
+        surface = multimodal_example()
+        blocked = dict(surface, id="blocked-city", play="https://bad.example/")
+        cards = {candidate["id"]: candidate for candidate in (card, surface, blocked)}
         with tempfile.TemporaryDirectory() as temporary, contextlib.redirect_stdout(io.StringIO()):
             root = Path(temporary)
             with patch.object(registry, "reputation_domains", return_value={"bad.example"}):
                 with patch.object(registry, "run_worker") as worker:
-                    registry.publish_index(root, {"sample-city": card, "blocked-city": blocked})
-            worker.assert_called_once()
+                    registry.publish_index(root, cards)
+            self.assertEqual(worker.call_count, 2)
             snapshot = json.loads((root / "index.json").read_bytes())
+            multimodal = json.loads((root / "index-v2.json").read_bytes())
         self.assertEqual(snapshot["cities"], [card])
+        self.assertEqual(multimodal["cities"], [card, surface])
+        self.assertEqual(snapshot["checkedAt"], multimodal["checkedAt"])
         self.assertRegex(snapshot["checkedAt"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 
     def test_empty_registry_publishes_without_a_network_request(self):
@@ -270,14 +397,17 @@ class ReputationTests(unittest.TestCase):
             with patch.object(registry, "reputation_domains") as reputation:
                 registry.publish_index(root, {})
             reputation.assert_not_called()
-            self.assertEqual(json.loads((root / "index.json").read_bytes())["cities"], [])
+            for name in registry.INDEX_FILES.values():
+                self.assertEqual(json.loads((root / name).read_bytes())["cities"], [])
 
     def test_failed_feed_preserves_previous_snapshot(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            published = root / "index.json"
-            published.write_bytes(b"previous")
+            published = [root / name for name in registry.INDEX_FILES.values()]
+            for path in published:
+                path.write_bytes(b"previous")
             with patch.object(registry, "reputation_domains", side_effect=registry.Invalid("feed unavailable")):
                 with self.assertRaises(registry.Invalid):
                     registry.publish_index(root, {"sample-city": example()})
-            self.assertEqual(published.read_bytes(), b"previous")
+            for path in published:
+                self.assertEqual(path.read_bytes(), b"previous")

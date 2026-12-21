@@ -1,0 +1,30 @@
+{
+  "version": 2,
+  "id": "sample-harbor",
+  "name": "Sample Harbor",
+  "play": "https://games.example.com/sample-harbor/",
+  "engine": "123abcd",
+  "gateways": [
+    {
+      "mode": "train",
+      "code": "CENTRAL",
+      "name": "Harbor Central Station",
+      "lat": 44.12,
+      "lon": -61.68
+    },
+    {
+      "mode": "bus",
+      "code": "CENTRAL",
+      "name": "Central Intercity Bus Station",
+      "lat": 44.12,
+      "lon": -61.681
+    },
+    {
+      "mode": "ship",
+      "code": "EAST-PIER",
+      "name": "East Pier Ferry Terminal",
+      "lat": 44.13,
+      "lon": -61.69
+    }
+  ]
+}
