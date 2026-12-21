@@ -112,9 +112,9 @@ def https_url(value, *, play=False):
         and not parts.netloc.endswith((".localhost", ".local", ".internal", ".home.arpa")),
         "expected a lowercase public DNS hostname without credentials or port",
     )
+    require(not any(label.startswith("xn--") for label in parts.netloc.split(".")),
+            "hostname may not use Punycode")
     if play:
-        require(not any(label.startswith("xn--") for label in parts.netloc.split(".")),
-                "play hostname may not use Punycode")
         require(
             PLAY_PATH.fullmatch(parts.path) is not None
             and not {".", ".."}.intersection(parts.path.split("/"))
@@ -217,7 +217,13 @@ def index(cards, checked_at=None, *, version=1):
     if checked_at is not None:
         result["checkedAt"] = checked_at
     serialized = (json.dumps(result, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
-    require(len(serialized) <= MAX_INDEX, f"{INDEX_FILES[version]} exceeds 2,000,000 bytes")
+    # PR and offline builds must leave room for the publisher's UTC stamp.
+    # Measure with the same serializer, without assigning fake freshness to a local build.
+    size = len(serialized)
+    if checked_at is None:
+        stamped = {**result, "checkedAt": "2000-01-01T00:00:00Z"}
+        size = len((json.dumps(stamped, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
+    require(size <= MAX_INDEX, f"{INDEX_FILES[version]} exceeds 2,000,000 bytes")
     return serialized
 
 

@@ -130,6 +130,10 @@ class CardTests(unittest.TestCase):
         with self.assertRaises(registry.Invalid):
             registry.parse_card(b'{"airports":[{"icao":"ZZAA","icao":"ZZAB"}]}')
 
+    def test_rejects_punycode_preview_like_the_exporter(self):
+        with self.assertRaisesRegex(registry.Invalid, "Punycode"):
+            registry.https_url("https://xn--bad-label.example.org/image.png", play=False)
+
     def test_rejects_noncanonical_play_urls(self):
         for url in [
             "http://example.org/", "https://EXAMPLE.org/", "https://user@example.org/",
@@ -175,10 +179,20 @@ class IndexTests(unittest.TestCase):
     def test_validates_v2_index_budget_before_writing_either_file(self):
         card = multimodal_example()
         cards = {card["id"]: card}
-        with patch.object(registry, "MAX_INDEX", 50):
+        with patch.object(registry, "MAX_INDEX", 100):
             registry.index(cards)
             with self.assertRaisesRegex(registry.Invalid, "index-v2.json exceeds"):
                 registry.build_indexes(cards)
+
+    def test_preflight_leaves_room_for_both_published_timestamps(self):
+        for version, card in [(1, example()), (2, multimodal_example())]:
+            with self.subTest(version=version):
+                cards = {card["id"]: card}
+                size = len(registry.index(cards, "2026-01-01T00:00:00Z", version=version))
+                with patch.object(registry, "MAX_INDEX", size):
+                    self.assertNotIn("checkedAt", json.loads(registry.index(cards, version=version)))
+                with patch.object(registry, "MAX_INDEX", size - 1), self.assertRaises(registry.Invalid):
+                    registry.build_indexes(cards)
 
     def test_rejects_duplicate_play_and_oversize_index(self):
         card = example()
