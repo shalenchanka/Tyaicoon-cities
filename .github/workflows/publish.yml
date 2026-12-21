@@ -26,7 +26,9 @@ jobs:
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: checked-index
-          path: index.json
+          path: |
+            index.json
+            index-v2.json
           retention-days: 1
           if-no-files-found: error
   publish:
@@ -45,8 +47,10 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
-          blob=$(git hash-object -w -- checked/index.json)
-          tree=$(printf '100644 blob %s\tindex.json\n' "$blob" | git mktree)
+          airport_blob=$(git hash-object -w -- checked/index.json)
+          multimodal_blob=$(git hash-object -w -- checked/index-v2.json)
+          tree=$(printf '100644 blob %s\tindex.json\n100644 blob %s\tindex-v2.json\n' \
+            "$airport_blob" "$multimodal_blob" | git mktree)
           parent=()
           if git ls-remote --exit-code origin refs/heads/published >/dev/null; then
             git fetch --depth=1 origin refs/heads/published

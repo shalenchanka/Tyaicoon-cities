@@ -28,6 +28,10 @@ MAX_HTML = 1024 * 1024
 MAX_URL = 2048
 MAX_CARDS = 1000
 MAX_INDEX = 2_000_000
+INDEX_FILES = {1: "index.json", 2: "index-v2.json"}
+GATEWAY_MODES = ("train", "bus", "ship")
+GATEWAY_CODE = r"[A-Z0-9]+(?:-[A-Z0-9]+)*"
+MAX_GATEWAYS = 128
 MAX_FEED = 24 * 1024 * 1024
 FEED_HOST = "cdn.jsdelivr.net"
 FEED_PATH = "/gh/hagezi/dns-blocklists@latest/wildcard/tif-onlydomains.txt"
@@ -108,9 +112,9 @@ def https_url(value, *, play=False):
         and not parts.netloc.endswith((".localhost", ".local", ".internal", ".home.arpa")),
         "expected a lowercase public DNS hostname without credentials or port",
     )
+    require(not any(label.startswith("xn--") for label in parts.netloc.split(".")),
+            "hostname may not use Punycode")
     if play:
-        require(not any(label.startswith("xn--") for label in parts.netloc.split(".")),
-                "play hostname may not use Punycode")
         require(
             PLAY_PATH.fullmatch(parts.path) is not None
             and not {".", ".."}.intersection(parts.path.split("/"))
@@ -120,28 +124,60 @@ def https_url(value, *, play=False):
     return parts
 
 
+def validate_location(location, label):
+    string(location["name"], f"{label} name", 100)
+    for key, bound in (("lon", 180), ("lat", 90)):
+        value = location[key]
+        require(type(value) in (int, float) and -bound <= value <= bound, f"invalid {key}")
+
+
+def validate_airports(airports):
+    require(isinstance(airports, list) and len(airports) <= 32,
+            "airports must be an array of up to 32 entries")
+    seen = set()
+    for airport in airports:
+        fields(airport, ("icao", "name", "lon", "lat"), ("iata",))
+        matches(airport["icao"], r"[A-Z]{4}", "ICAO code", 4)
+        require(airport["icao"] not in seen, "duplicate ICAO in one city")
+        seen.add(airport["icao"])
+        validate_location(airport, "airport")
+        if "iata" in airport:
+            matches(airport["iata"], r"[A-Z]{3}", "IATA code", 3)
+
+
+def validate_gateways(gateways):
+    require(isinstance(gateways, list) and len(gateways) <= MAX_GATEWAYS,
+            f"gateways must be an array of up to {MAX_GATEWAYS} entries")
+    seen = set()
+    for gateway in gateways:
+        fields(gateway, ("mode", "code", "name", "lon", "lat"))
+        require(gateway["mode"] in GATEWAY_MODES, "invalid gateway mode")
+        matches(gateway["code"], GATEWAY_CODE, "gateway code", 24)
+        identity = (gateway["mode"], gateway["code"])
+        require(identity not in seen, "duplicate gateway code in one city and mode")
+        seen.add(identity)
+        validate_location(gateway, "gateway")
+
+
 def validate_card(card, city_id=None):
-    fields(card, ("version", "id", "name", "play", "engine", "airports"), ("preview", "credits"))
-    require(type(card["version"]) is int and card["version"] == 1, "expected version 1")
+    require(isinstance(card, dict) and type(card.get("version")) is int
+            and card["version"] in INDEX_FILES, "expected card version 1 or 2")
+    required = ("version", "id", "name", "play", "engine")
+    optional = ("preview", "credits")
+    if card["version"] == 1:
+        fields(card, (*required, "airports"), optional)
+    else:
+        fields(card, required, (*optional, "airports", "gateways"))
     matches(card["id"], CITY_ID, "city ID", 48)
     require(city_id is None or card["id"] == city_id, "city ID must match its filename")
     string(card["name"], "city name", 80)
     https_url(card["play"], play=True)
     matches(card["engine"], r"[0-9a-f]{7,40}", "engine revision", 40)
-    require(isinstance(card["airports"], list) and 1 <= len(card["airports"]) <= 32,
-            "airports must contain between 1 and 32 entries")
-    seen = set()
-    for airport in card["airports"]:
-        fields(airport, ("icao", "name", "lon", "lat"), ("iata",))
-        matches(airport["icao"], r"[A-Z]{4}", "ICAO code", 4)
-        require(airport["icao"] not in seen, "duplicate ICAO in one city")
-        seen.add(airport["icao"])
-        string(airport["name"], "airport name", 100)
-        for key, bound in (("lon", 180), ("lat", 90)):
-            value = airport[key]
-            require(type(value) in (int, float) and -bound <= value <= bound, f"invalid {key}")
-        if "iata" in airport:
-            matches(airport["iata"], r"[A-Z]{3}", "IATA code", 3)
+    if "airports" in card:
+        validate_airports(card["airports"])
+    if "gateways" in card:
+        validate_gateways(card["gateways"])
+    require(card.get("airports") or card.get("gateways"), "city must declare at least one gateway")
     if "preview" in card:
         https_url(card["preview"])
     if "credits" in card:
@@ -164,16 +200,50 @@ def add_card(cards, path, data):
     cards[city_id] = card
 
 
-def index(cards, checked_at=None):
+def airport_card(card):
+    if card["version"] == 1:
+        return card
+    return {key: 1 if key == "version" else value
+            for key, value in card.items() if key != "gateways"}
+
+
+def index(cards, checked_at=None, *, version=1):
     require(len(cards) <= MAX_CARDS, "registry exceeds 1000 city cards")
     entries = [cards[city_id] for city_id in sorted(cards)]
     require(len({card["play"] for card in entries}) == len(entries), "duplicate play URL")
-    result = {"version": 1, "cities": entries}
+    if version == 1:
+        entries = [airport_card(card) for card in entries if card.get("airports")]
+    result = {"version": version, "cities": entries}
     if checked_at is not None:
         result["checkedAt"] = checked_at
     serialized = (json.dumps(result, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
-    require(len(serialized) <= MAX_INDEX, "generated index exceeds 2,000,000 bytes")
+    # PR and offline builds must leave room for the publisher's UTC stamp.
+    # Measure with the same serializer, without assigning fake freshness to a local build.
+    size = len(serialized)
+    if checked_at is None:
+        stamped = {**result, "checkedAt": "2000-01-01T00:00:00Z"}
+        size = len((json.dumps(stamped, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
+    require(size <= MAX_INDEX, f"{INDEX_FILES[version]} exceeds 2,000,000 bytes")
     return serialized
+
+
+def build_indexes(cards, checked_at=None):
+    return {name: index(cards, checked_at, version=version)
+            for version, name in INDEX_FILES.items()}
+
+
+def write_indexes(root, indexes):
+    staged = {}
+    try:
+        for name, serialized in indexes.items():
+            with NamedTemporaryFile(dir=root, delete=False) as stream:
+                staged[name] = Path(stream.name)
+                stream.write(serialized)
+        for name, path in staged.items():
+            path.replace(root / name)
+    finally:
+        for path in staged.values():
+            path.unlink(missing_ok=True)
 
 
 def local_cards(root):
@@ -430,15 +500,7 @@ def publish_index(root, cards):
         else:
             approved[city_id] = card
     timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
-    serialized = index(approved, checked_at=timestamp)
-    with NamedTemporaryFile(dir=root, delete=False) as stream:
-        temporary = Path(stream.name)
-        try:
-            stream.write(serialized)
-            stream.close()
-            temporary.replace(root / "index.json")
-        finally:
-            temporary.unlink(missing_ok=True)
+    write_indexes(root, build_indexes(approved, checked_at=timestamp))
     print(f"Published {len(approved)} city cards. Suspended {len(cards) - len(approved)}.")
 
 
@@ -446,9 +508,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("check", help="validate local city cards offline")
-    commands.add_parser("publish", help="recheck all cities and write the public index")
-    build = commands.add_parser("build", help="write the local index.json offline")
-    build.add_argument("--check", action="store_true", help="require an up-to-date index")
+    commands.add_parser("publish", help="recheck all cities and write the public indexes")
+    build = commands.add_parser("build", help="write both local indexes offline")
+    build.add_argument("--check", action="store_true", help="require both indexes to be up to date")
     pr = commands.add_parser("pr", help="validate a proposed merge from Git objects")
     pr.add_argument("base")
     pr.add_argument("head")
@@ -471,25 +533,26 @@ def main():
             require(COMMIT.fullmatch(rev), "expected a full SHA-1 revision")
         parents = git("show", "-s", "--format=%P", args.merge).decode("ascii").split()
         require(parents == [args.base, args.head], "merge revision does not match the workflow event")
-        changed_index = git("diff", "--name-only", "-z", args.base, args.merge, "--", "index.json")
-        require(not changed_index, "index.json is generated by the publication workflow")
+        changed_index = git("diff", "--name-only", "-z", args.base, args.merge, "--", *INDEX_FILES.values())
+        require(not changed_index, "public indexes are generated by the publication workflow")
         old, new = committed_cards(args.base), committed_cards(args.merge)
-        index(new)
+        build_indexes(new)
         verify_changed(old, new)
         print(f"Validated {len(new)} proposed city cards.")
         return
     root = Path(__file__).resolve().parents[1]
     cards = local_cards(root)
-    serialized = index(cards)
+    indexes = build_indexes(cards)
     if args.command == "publish":
         publish_index(root, cards)
         return
     if args.command == "build":
-        output = root / "index.json"
         if args.check:
-            require(output.read_bytes() == serialized, "index.json needs regeneration")
+            for name, serialized in indexes.items():
+                output = root / name
+                require(output.is_file() and output.read_bytes() == serialized, f"{name} needs regeneration")
         else:
-            output.write_bytes(serialized)
+            write_indexes(root, indexes)
     print(f"Validated {len(cards)} city cards.")
 
 
