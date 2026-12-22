@@ -1,22 +1,5 @@
 {
   "version": 2,
-  "cities": [
-    {
-      "version": 1,
-      "id": "vilnius",
-      "name": "Vilnius",
-      "play": "https://thevilnius.com/",
-      "airports": [
-        {
-          "icao": "EYVI",
-          "iata": "VNO",
-          "name": "Vilnius Airport",
-          "lon": 25.285795,
-          "lat": 54.634173
-        }
-      ],
-      "engine": "540ca0c363b497882ef032a3b7d3b2f5d990f76e"
-    }
-  ],
-  "checkedAt": "2026-12-22T10:32:54Z"
+  "cities": [],
+  "checkedAt": "2026-12-22T20:54:59Z"
 }
